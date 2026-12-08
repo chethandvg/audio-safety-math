@@ -12,8 +12,8 @@ repository-code: "https://github.com/chethandvg/audio-safety-math"
 url: "https://chethandvg.github.io/frequencies-of-life/repos/audio-safety-math/"
 license: Apache-2.0
 doi: 10.5281/zenodo.24044023
-version: 0.1.0
-date-released: "2026-11-07"
+version: 0.1.1
+date-released: "2026-12-08"
 keywords:
   - audio
   - loudness

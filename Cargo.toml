@@ -1,6 +1,6 @@
 [package]
 name = "audio-safety-math"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Decibel arithmetic, noise-dose rules and loudness metering in Rust, Python and WebAssembly, with Lean 4 proofs of the dose rule."
@@ -15,8 +15,7 @@ include = ["/src", "/README.md", "/LICENSE", "/NOTICE", "/CHANGELOG.md"]
 
 [dependencies]
 # normalize reuses signal-core's zero-phase high-pass, as lifesound.py did.
-signal-core = { git = "https://github.com/chethandvg/signal-core", tag = "v0.1.0" }
-# Local form: signal-core = { path = "../signal-core" }
+signal-core = "0.1.1"
 
 [dev-dependencies]
 golden-vectors = { git = "https://github.com/chethandvg/evidence-kernel", tag = "v0.1.0" }

@@ -6,6 +6,9 @@
 [![Proofs](https://github.com/chethandvg/audio-safety-math/actions/workflows/proofs.yml/badge.svg)](https://github.com/chethandvg/audio-safety-math/actions/workflows/proofs.yml)
 [![Licence](https://img.shields.io/badge/licence-Apache--2.0-blue)](LICENSE)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24044023.svg)](https://doi.org/10.5281/zenodo.24044023)
+[![crates.io](https://img.shields.io/crates/v/audio-safety-math)](https://crates.io/crates/audio-safety-math)
+[![PyPI](https://img.shields.io/pypi/v/audio-safety-math)](https://pypi.org/project/audio-safety-math/)
+[![npm](https://img.shields.io/npm/v/@chethandvg/audio-safety-math)](https://www.npmjs.com/package/@chethandvg/audio-safety-math)
 
 Part of **[Frequencies of Life](https://chethandvg.github.io/frequencies-of-life/)**, open code for the rhythms of life in which every claim says how it is known: proved, verified, tested, referenced or assumed.
 
@@ -48,8 +51,8 @@ Three groups of functions, with the same names and positional arguments in Rust,
 
 ```toml
 [dependencies]
-audio-safety-math = { git = "https://github.com/chethandvg/audio-safety-math", tag = "v0.1.0" }
-signal-core = { git = "https://github.com/chethandvg/signal-core", tag = "v0.1.0" } # only for osc in this example
+audio-safety-math = "0.1.1"
+signal-core = "0.1.1" # only for osc in this example
 ```
 
 ```rust
@@ -73,10 +76,10 @@ let stereo: Vec<f64> = tone.iter().flat_map(|&v| [0.0708 * v; 2]).collect();
 let lufs = integrated_loudness(&stereo, &[1.0, 1.0], 48_000)?; // -22.99 LUFS
 ```
 
-**Python** (builds the Rust core with maturin; signals come back as numpy arrays)
+**Python** (wheels for the usual Linux, macOS and Windows platforms, listed in [bindings/python](bindings/python); signals come back as numpy arrays)
 
 ```bash
-pip install "git+https://github.com/chethandvg/audio-safety-math@v0.1.0#subdirectory=bindings/python"
+pip install audio-safety-math
 ```
 
 ```python
@@ -98,10 +101,14 @@ asm.k_weighting(48000)  # [[1.53512485958697, ...], [1.0, -2.0, 1.0, ...]]: BS.1
 asm.rms_dbfs([0.0, 0.0])  # ValueError: x must be a signal that is not silent: ...
 ```
 
-**JavaScript / WebAssembly** (build steps in [bindings/wasm](bindings/wasm))
+**JavaScript / WebAssembly** (the browser build is shown; in Node, `require("@chethandvg/audio-safety-math")` gives the same functions and needs no `init()`; more in [bindings/wasm](bindings/wasm))
+
+```bash
+npm install @chethandvg/audio-safety-math
+```
 
 ```js
-import init, { allowed_time, noise_dose, integrated_loudness } from "./pkg/web/audio_safety_math_wasm.js";
+import init, { allowed_time, noise_dose, integrated_loudness } from "@chethandvg/audio-safety-math/web";
 
 await init();
 allowed_time(88);                  // 4 (hours; omitted arguments take the NIOSH rule)
