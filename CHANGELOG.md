@@ -4,6 +4,14 @@ All notable changes are listed here. The format follows [Keep a Changelog](https
 
 ## [Unreleased]
 
+### Added
+
+- `LoudnessMeter` (Rust): BS.1770 loudness of a signal that comes in pieces. `new(&weights, sr)`, `reserve(frames)`, `push(&[f32])` or `push(&[f64])` with whole interleaved frames in pieces of any lengths, then `integrated()`, `momentary()` and `short_term()`. It keeps the filter memory of each channel and one number per channel and 100 ms hop (160 bytes for a second of stereo), never the signal. Its readings equal the one-shot functions' bit for bit (`safety:LOUDNESS-METER-STREAM`). The Python and WebAssembly packages are unchanged.
+
+### Changed
+
+- `integrated_loudness`, `momentary_loudness` and `short_term_loudness` are now the meter fed once, and `k_weight` shares its one filter step, so there is one loudness computation. They no longer copy the signal. No result changed: compared with 0.1.1 on 30 signals, 4,178,815 values are equal bit for bit and 41 errors word for word.
+
 ## [0.1.1] - 2026-12-08
 
 ### Changed

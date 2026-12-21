@@ -8,10 +8,10 @@
 //! long, too long for the shared vector files, so this check runs in Rust only;
 //! the bindings call the same code.
 
-use audio_safety_math::{
-    db_to_amplitude, integrated_loudness, momentary_loudness, short_term_loudness,
-};
-use serde_json::Value;
+mod support;
+
+use audio_safety_math::{integrated_loudness, momentary_loudness, short_term_loudness};
+use support::{ebu_cases, floats, signal};
 
 /// Agreement with pyloudnorm: its DeMan filters reproduce the published
 /// coefficients to 10⁻¹², and both meters sum the same blocks in double
@@ -29,49 +29,10 @@ fn claimed_tolerance(case: u64, measure: &str, published: f64) -> f64 {
     }
 }
 
-fn floats(v: &Value) -> Vec<f64> {
-    v.as_array()
-        .expect("an array")
-        .iter()
-        .map(|x| x.as_f64().expect("a number"))
-        .collect()
-}
-
-/// The case's 1 kHz sine, interleaved, each segment at its level in dBFS
-/// (one level for every channel, or one per channel).
-fn signal(sr: u32, hz: f64, channels: usize, segments: &[Value]) -> Vec<f64> {
-    let parts: Vec<(usize, Vec<f64>)> = segments
-        .iter()
-        .map(|s| {
-            let n = (s[0].as_f64().unwrap() * f64::from(sr)).round() as usize;
-            let level = &s[1];
-            let dbfs = if level.is_array() {
-                floats(level)
-            } else {
-                vec![level.as_f64().unwrap(); channels]
-            };
-            (
-                n,
-                dbfs.iter().map(|&d| db_to_amplitude(d).unwrap()).collect(),
-            )
-        })
-        .collect();
-    let total: usize = parts.iter().map(|(n, _)| n).sum();
-    let tone = signal_core::osc(hz, total as f64 / f64::from(sr), sr, 0.0).unwrap();
-    assert_eq!(tone.len(), total);
-    let gains = parts.iter().flat_map(|(n, g)| std::iter::repeat_n(g, *n));
-    tone.iter()
-        .zip(gains)
-        .flat_map(|(&v, g)| g.iter().map(move |a| a * v))
-        .collect()
-}
-
 #[test]
 fn ebu_tech_3341_test_signals() {
-    let doc: Value = serde_json::from_str(include_str!("ebu3341.json")).unwrap();
-    let sr = u32::try_from(doc["sr"].as_u64().unwrap()).unwrap();
-    let hz = doc["hz"].as_f64().unwrap();
-    for case in doc["cases"].as_array().unwrap() {
+    let (sr, hz, cases) = ebu_cases();
+    for case in &cases {
         let weights = floats(&case["weights"]);
         let x = signal(sr, hz, weights.len(), case["segments"].as_array().unwrap());
         let (expected, tol) = (

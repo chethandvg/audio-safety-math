@@ -22,7 +22,9 @@
 //!   exchange rate, `safety:NIOSH-REL`) as the usual parameters.
 //! * **Loudness** per ITU-R BS.1770: the K-weighting filter at any sample rate
 //!   ([`k_weighting`], [`k_weight`]) and the gated [`integrated_loudness`] in
-//!   LUFS, with [`momentary_loudness`] and [`short_term_loudness`].
+//!   LUFS, with [`momentary_loudness`] and [`short_term_loudness`]; and
+//!   [`LoudnessMeter`], which measures the same from a signal that comes in
+//!   pieces (a whole track, read once, without holding it).
 //!
 //! ```
 //! use audio_safety_math::{allowed_time, integrated_loudness, sum_incoherent_db};
@@ -71,8 +73,8 @@ pub use dose::{
     CRITERION_HOURS, NIOSH_CRITERION_DB, NIOSH_EXCHANGE_DB, allowed_time, noise_dose, twa_from_dose,
 };
 pub use loudness::{
-    ABSOLUTE_GATE_LKFS, K_WEIGHTING_MIN_SR, RELATIVE_GATE_LU, SURROUND_WEIGHT, integrated_loudness,
-    k_weight, k_weighting, momentary_loudness, short_term_loudness,
+    ABSOLUTE_GATE_LKFS, K_WEIGHTING_MIN_SR, LoudnessMeter, RELATIVE_GATE_LU, SURROUND_WEIGHT,
+    integrated_loudness, k_weight, k_weighting, momentary_loudness, short_term_loudness,
 };
 
 /// An argument (or the result) outside the range the function accepts.
@@ -190,14 +192,19 @@ fn fits(x: f64) -> Result<f64> {
 
 /// The number of frames in an interleaved buffer of `channels` channels.
 fn frames(name: &'static str, x: &[f64], channels: usize) -> Result<usize> {
+    whole_frames(name, x.len(), channels)
+}
+
+/// The number of frames in `len` interleaved samples of `channels` channels.
+fn whole_frames(name: &'static str, len: usize, channels: usize) -> Result<usize> {
     require(channels >= 1, "channels", channels as f64, "at least 1")?;
     require(
-        x.len() % channels == 0,
+        len % channels == 0,
         name,
-        x.len() as f64,
+        len as f64,
         "a whole number of frames long (a multiple of channels)",
     )?;
-    Ok(x.len() / channels)
+    Ok(len / channels)
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@
 //! Loudness per ITU-R BS.1770: K-weighting, gating blocks and integrated,
 //! momentary and short-term loudness in LUFS.
 
-use crate::{Result, SafetyError, all_finite, each, frames, require};
+use crate::{Result, SafetyError, all_finite, each, frames, require, whole_frames};
 
 /// The absolute gate of BS.1770: blocks at or below −70 LKFS are ignored.
 pub const ABSOLUTE_GATE_LKFS: f64 = -70.0;
@@ -104,37 +104,49 @@ pub fn k_weighting(sr: u32) -> Result<[[f64; 5]; 2]> {
     Ok([SHELF.biquad(fs), HIGH_PASS.biquad(fs)])
 }
 
-/// Filters channel `c` of the interleaved `y` in place (transposed direct form II).
-fn filter_channel(y: &mut [f64], channels: usize, c: usize, [b0, b1, b2, a1, a2]: Biquad) {
-    let (mut s1, mut s2) = (0.0, 0.0);
-    for v in y.iter_mut().skip(c).step_by(channels) {
-        let x = *v;
-        let out = b0 * x + s1;
-        s1 = b1 * x - a1 * out + s2;
-        s2 = b2 * x - a2 * out;
-        *v = out;
+/// The memory of one second-order section (transposed direct form II).
+#[derive(Debug, Clone, Copy, Default)]
+struct Memory {
+    s1: f64,
+    s2: f64,
+}
+
+impl Memory {
+    /// One sample through the section.
+    #[inline]
+    fn step(&mut self, &[b0, b1, b2, a1, a2]: &Biquad, x: f64) -> f64 {
+        let out = b0 * x + self.s1;
+        self.s1 = b1 * x - a1 * out + self.s2;
+        self.s2 = b2 * x - a2 * out;
+        out
     }
 }
 
-/// `x` through both stages, each channel from rest; the output is not checked.
-fn k_filtered(x: &[f64], channels: usize, sr: u32) -> Result<Vec<f64>> {
-    frames("x", x, channels)?;
-    all_finite("x", x)?;
-    let stages = k_weighting(sr)?;
-    let mut y = x.to_vec();
-    for c in 0..channels {
-        stages
-            .iter()
-            .for_each(|&s| filter_channel(&mut y, channels, c, s));
-    }
-    Ok(y)
+/// One channel's memory of both K-weighting stages.
+type Weighting = [Memory; 2];
+
+/// One sample of one channel through the shelf and then the high-pass: the
+/// one K-weighting step, shared by [`k_weight`] and [`LoudnessMeter`].
+#[inline]
+fn k_step(stages: &[Biquad; 2], memory: &mut Weighting, x: f64) -> f64 {
+    let shelved = memory[0].step(&stages[0], x);
+    memory[1].step(&stages[1], shelved)
 }
 
 /// `x` (interleaved, `channels` channels) through the [`k_weighting`] filter,
 /// each channel separately, starting from rest. An output sample too large for
 /// an `f64` (input near the largest `f64`) is an error.
 pub fn k_weight(x: &[f64], channels: usize, sr: u32) -> Result<Vec<f64>> {
-    let y = k_filtered(x, channels, sr)?;
+    frames("x", x, channels)?;
+    all_finite("x", x)?;
+    let stages = k_weighting(sr)?;
+    let mut memory = vec![Weighting::default(); channels];
+    let mut y = x.to_vec();
+    for frame in y.chunks_exact_mut(channels) {
+        for (v, m) in frame.iter_mut().zip(&mut memory) {
+            *v = k_step(&stages, m, *v);
+        }
+    }
     let fit = "small enough to fit in an f64 in every element";
     each("result", &y, f64::is_finite, fit).map(|()| y)
 }
@@ -147,65 +159,22 @@ fn energy(p: f64) -> Result<f64> {
     require(p.is_finite(), "x", p, ENERGY).map(|()| p)
 }
 
-/// The K-weighted energy of `x` in 100 ms hops: `energy[k·channels + c]` is the
-/// sum of squares of channel `c` over frames `bounds[k] .. bounds[k + 1]`, with
-/// `bounds[k] = ⌊k·sr/10⌋`. Only complete hops are kept.
-struct Hops {
-    energy: Vec<f64>,
-    bounds: Vec<usize>,
-    channels: usize,
-}
-
-impl Hops {
-    fn new(x: &[f64], weights: &[f64], sr: u32) -> Result<Self> {
-        let channels = weights.len();
-        require(channels >= 1, "weights", 0.0, "at least one channel weight")?;
-        each(
-            "weights",
-            weights,
-            |w| w.is_finite() && w >= 0.0,
-            "finite and at least 0 for every channel",
-        )?;
-        let n = frames("x", x, channels)? as u64;
-        let y = k_filtered(x, channels, sr)?;
-        let hops = n * HOPS_PER_SECOND / u64::from(sr);
-        let bounds: Vec<usize> = (0..=hops)
-            .map(|k| (k * u64::from(sr) / HOPS_PER_SECOND) as usize)
-            .collect();
-        let mut energy = vec![0.0; hops as usize * channels];
-        for (k, hop) in bounds.windows(2).enumerate() {
-            let sums = &mut energy[k * channels..(k + 1) * channels];
-            for frame in y[hop[0] * channels..hop[1] * channels].chunks_exact(channels) {
-                sums.iter_mut().zip(frame).for_each(|(s, v)| *s += v * v);
-            }
-        }
-        Ok(Self {
-            energy,
-            bounds,
-            channels,
-        })
-    }
-
-    /// The channel-weighted mean square `Σ_c G_c · z_c` of every window of
-    /// `hops` consecutive hops, one window per hop. Channels of weight 0 take
-    /// no part; a mean square too large for an `f64` is an error.
-    fn window_powers(&self, weights: &[f64], hops: usize) -> Result<Vec<f64>> {
-        let count = (self.bounds.len() - 1).saturating_sub(hops - 1);
-        let powers: Vec<f64> = (0..count)
-            .map(|j| {
-                let len = (self.bounds[j + hops] - self.bounds[j]) as f64;
-                let rows = &self.energy[j * self.channels..(j + hops) * self.channels];
-                let weighted: f64 = weights
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &g)| g > 0.0)
-                    .map(|(c, g)| g * rows.iter().skip(c).step_by(self.channels).sum::<f64>())
-                    .sum();
-                weighted / len
-            })
-            .collect();
-        each("x", &powers, f64::is_finite, ENERGY).map(|()| powers)
-    }
+/// The channel weights of a loudness measurement: at least one, each finite
+/// and at least 0. Returns the number of channels.
+fn channel_count(weights: &[f64]) -> Result<usize> {
+    require(
+        !weights.is_empty(),
+        "weights",
+        0.0,
+        "at least one channel weight",
+    )?;
+    each(
+        "weights",
+        weights,
+        |w| w.is_finite() && w >= 0.0,
+        "finite and at least 0 for every channel",
+    )?;
+    Ok(weights.len())
 }
 
 fn lufs(power: f64) -> f64 {
@@ -215,6 +184,204 @@ fn lufs(power: f64) -> f64 {
 fn mean(xs: impl ExactSizeIterator<Item = f64>) -> f64 {
     let n = xs.len() as f64;
     xs.sum::<f64>() / n
+}
+
+/// A BS.1770 loudness meter that takes its signal piece by piece.
+///
+/// It keeps the K-weighting memory of every channel and the K-weighted energy
+/// of every complete 100 ms hop (one `f64` per channel and hop: 160 bytes for a
+/// second of stereo), never the signal itself, so a whole track can be measured
+/// while it is read. The pieces may have any lengths: the readings depend only
+/// on the samples, not on how they were cut, and they equal
+/// [`integrated_loudness`], [`momentary_loudness`] and [`short_term_loudness`]
+/// of the whole signal bit for bit, because those three functions are this
+/// meter fed once.
+///
+/// ```
+/// use audio_safety_math::{LoudnessMeter, integrated_loudness};
+///
+/// let sr = 48_000;
+/// let stereo: Vec<f32> = (0..2 * sr)
+///     .flat_map(|i| {
+///         let v = 0.1 * (i as f32 * 0.13).sin();
+///         [v, v]
+///     })
+///     .collect();
+/// let mut meter = LoudnessMeter::new(&[1.0, 1.0], sr)?;
+/// for piece in stereo.chunks(2 * 128) {
+///     meter.push(piece)?; // f32 or f64 samples, whole frames
+/// }
+/// let whole: Vec<f64> = stereo.iter().map(|&v| f64::from(v)).collect();
+/// assert_eq!(meter.integrated()?, integrated_loudness(&whole, &[1.0, 1.0], sr)?);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone)]
+pub struct LoudnessMeter {
+    weights: Vec<f64>,
+    sr: u64,
+    stages: [Biquad; 2],
+    memory: Vec<Weighting>,
+    /// The sum of squares of each channel over the hop that is being filled.
+    filling: Vec<f64>,
+    /// `energy[k·channels + c]`: the sum of squares of channel `c` over frames
+    /// `bound(k) .. bound(k + 1)`, for every hop whose last frame has come.
+    energy: Vec<f64>,
+    frames: u64,
+    /// The frame count at which the hop being filled is complete.
+    hop_end: u64,
+}
+
+impl LoudnessMeter {
+    /// A meter for `weights.len()` interleaved channels at `sr` samples per
+    /// second, every channel at rest. `weights[c]` is the BS.1770 weight of
+    /// channel `c`, as in [`integrated_loudness`]; `sr` must be at least
+    /// [`K_WEIGHTING_MIN_SR`].
+    pub fn new(weights: &[f64], sr: u32) -> Result<Self> {
+        let channels = channel_count(weights)?;
+        let stages = k_weighting(sr)?;
+        let mut meter = Self {
+            weights: weights.to_vec(),
+            sr: u64::from(sr),
+            stages,
+            memory: vec![Weighting::default(); channels],
+            filling: vec![0.0; channels],
+            energy: Vec::new(),
+            frames: 0,
+            hop_end: 0,
+        };
+        meter.hop_end = meter.bound(1);
+        Ok(meter)
+    }
+
+    /// The first frame of hop `k`: `⌊k·sr/10⌋`.
+    fn bound(&self, k: usize) -> u64 {
+        k as u64 * self.sr / HOPS_PER_SECOND
+    }
+
+    /// Makes room for a signal of `frames` frames in all, so that [`push`]
+    /// requests no memory on the way.
+    ///
+    /// [`push`]: LoudnessMeter::push
+    pub fn reserve(&mut self, frames: u64) {
+        let hops = usize::try_from(frames / (self.sr / HOPS_PER_SECOND) + 1).unwrap_or(usize::MAX);
+        let room = hops.saturating_mul(self.weights.len());
+        self.energy.reserve(room.saturating_sub(self.energy.len()));
+    }
+
+    /// The next piece of the signal: whole interleaved frames of `f32` or
+    /// `f64` samples. A piece that is not a whole number of frames long, or
+    /// that holds a NaN or an infinite sample, is an error and leaves the
+    /// meter as it was.
+    pub fn push<T: Copy + Into<f64>>(&mut self, x: &[T]) -> Result<()> {
+        whole_frames("x", x.len(), self.weights.len())?;
+        if let Some(bad) = x.iter().map(|&v| v.into()).find(|v: &f64| !v.is_finite()) {
+            return require(false, "x", bad, "finite in every element");
+        }
+        self.feed(x);
+        Ok(())
+    }
+
+    /// Whole frames of finite samples through the K-weighting into the hops.
+    fn feed<T: Copy + Into<f64>>(&mut self, x: &[T]) {
+        for frame in x.chunks_exact(self.weights.len()) {
+            let channels = self.memory.iter_mut().zip(&mut self.filling);
+            for (&v, (memory, sum)) in frame.iter().zip(channels) {
+                let y = k_step(&self.stages, memory, v.into());
+                *sum += y * y;
+            }
+            self.frames += 1;
+            if self.frames == self.hop_end {
+                self.energy.extend_from_slice(&self.filling);
+                self.filling.fill(0.0);
+                self.hop_end = self.bound(self.energy.len() / self.weights.len() + 1);
+            }
+        }
+    }
+
+    /// The number of frames taken so far.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// The channel-weighted mean square `Σ_c G_c · z_c` of every window of
+    /// `hops` consecutive hops, one window per hop. A hop counts once
+    /// `⌊10·frames/sr⌋` has reached it. Channels of weight 0 take no part; a
+    /// mean square too large for an `f64` is an error.
+    fn window_powers(&self, hops: usize) -> Result<Vec<f64>> {
+        let channels = self.weights.len();
+        let complete = (self.frames * HOPS_PER_SECOND / self.sr) as usize;
+        let count = complete.saturating_sub(hops - 1);
+        let powers: Vec<f64> = (0..count)
+            .map(|j| {
+                let len = (self.bound(j + hops) - self.bound(j)) as f64;
+                let rows = &self.energy[j * channels..(j + hops) * channels];
+                let weighted: f64 = self
+                    .weights
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &g)| g > 0.0)
+                    .map(|(c, g)| g * rows.iter().skip(c).step_by(channels).sum::<f64>())
+                    .sum();
+                weighted / len
+            })
+            .collect();
+        each("x", &powers, f64::is_finite, ENERGY).map(|()| powers)
+    }
+
+    /// The gated integrated loudness, in LUFS, of everything taken so far: see
+    /// [`integrated_loudness`], which also lists the errors.
+    pub fn integrated(&self) -> Result<f64> {
+        let blocks = self.window_powers(BLOCK_HOPS)?;
+        require(
+            !blocks.is_empty(),
+            "x",
+            (self.frames * self.weights.len() as u64) as f64,
+            "at least 400 ms long (one gating block)",
+        )?;
+        let level: Vec<f64> = blocks.iter().map(|&p| lufs(p)).collect();
+        let above = |gate: f64| {
+            let kept = blocks.iter().zip(&level).filter(move |&(_, &l)| l > gate);
+            kept.map(|(&p, _)| p).collect::<Vec<f64>>()
+        };
+        let absolute = above(ABSOLUTE_GATE_LKFS);
+        if absolute.is_empty() {
+            return Err(SafetyError {
+                name: "x",
+                value: level.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                requirement: "louder than the absolute gate (-70 LKFS) in at least one 400 ms block",
+            });
+        }
+        let relative = lufs(energy(mean(absolute.into_iter()))?) + RELATIVE_GATE_LU;
+        let gated = above(relative.max(ABSOLUTE_GATE_LKFS));
+        Ok(lufs(energy(mean(gated.into_iter()))?))
+    }
+
+    /// The momentary loudness, in LUFS, of everything taken so far: see
+    /// [`momentary_loudness`].
+    pub fn momentary(&self) -> Result<Vec<f64>> {
+        self.windows(BLOCK_HOPS)
+    }
+
+    /// The short-term loudness, in LUFS, of everything taken so far: see
+    /// [`short_term_loudness`].
+    pub fn short_term(&self) -> Result<Vec<f64>> {
+        self.windows(SHORT_TERM_HOPS)
+    }
+
+    fn windows(&self, hops: usize) -> Result<Vec<f64>> {
+        Ok(self.window_powers(hops)?.into_iter().map(lufs).collect())
+    }
+}
+
+/// A meter that has taken the whole of `x`: the one-shot functions below are
+/// this, so there is one loudness computation.
+fn measured(x: &[f64], weights: &[f64], sr: u32) -> Result<LoudnessMeter> {
+    let n = frames("x", x, channel_count(weights)?)?;
+    all_finite("x", x)?;
+    let mut meter = LoudnessMeter::new(weights, sr)?;
+    meter.reserve(n as u64);
+    meter.feed(x);
+    Ok(meter)
 }
 
 /// The gated integrated loudness of ITU-R BS.1770 in LUFS. `x` holds
@@ -228,30 +395,9 @@ fn mean(xs: impl ExactSizeIterator<Item = f64>) -> f64 {
 /// blocks above both gates. A signal shorter than 400 ms, one whose blocks all
 /// fall below the absolute gate (silence, say), or one whose K-weighted energy
 /// overflows an `f64` (samples of about 10¹⁵² or more) is an error.
+/// [`LoudnessMeter`] measures the same from a signal that comes in pieces.
 pub fn integrated_loudness(x: &[f64], weights: &[f64], sr: u32) -> Result<f64> {
-    let blocks = Hops::new(x, weights, sr)?.window_powers(weights, BLOCK_HOPS)?;
-    require(
-        !blocks.is_empty(),
-        "x",
-        x.len() as f64,
-        "at least 400 ms long (one gating block)",
-    )?;
-    let level: Vec<f64> = blocks.iter().map(|&p| lufs(p)).collect();
-    let above = |gate: f64| {
-        let kept = blocks.iter().zip(&level).filter(move |&(_, &l)| l > gate);
-        kept.map(|(&p, _)| p).collect::<Vec<f64>>()
-    };
-    let absolute = above(ABSOLUTE_GATE_LKFS);
-    if absolute.is_empty() {
-        return Err(SafetyError {
-            name: "x",
-            value: level.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            requirement: "louder than the absolute gate (-70 LKFS) in at least one 400 ms block",
-        });
-    }
-    let relative = lufs(energy(mean(absolute.into_iter()))?) + RELATIVE_GATE_LU;
-    let gated = above(relative.max(ABSOLUTE_GATE_LKFS));
-    Ok(lufs(energy(mean(gated.into_iter()))?))
+    measured(x, weights, sr)?.integrated()
 }
 
 /// Momentary loudness in LUFS: the loudness of every 400 ms window, one every
@@ -260,18 +406,13 @@ pub fn integrated_loudness(x: &[f64], weights: &[f64], sr: u32) -> Result<f64> {
 /// weights are as in [`integrated_loudness`], and so is the error for energy
 /// that overflows; a signal shorter than 400 ms gives no values.
 pub fn momentary_loudness(x: &[f64], weights: &[f64], sr: u32) -> Result<Vec<f64>> {
-    meter(x, weights, sr, BLOCK_HOPS)
+    measured(x, weights, sr)?.momentary()
 }
 
 /// Short-term loudness in LUFS: the loudness of every 3 s window, one every
 /// 100 ms, ungated; otherwise as [`momentary_loudness`].
 pub fn short_term_loudness(x: &[f64], weights: &[f64], sr: u32) -> Result<Vec<f64>> {
-    meter(x, weights, sr, SHORT_TERM_HOPS)
-}
-
-fn meter(x: &[f64], weights: &[f64], sr: u32, hops: usize) -> Result<Vec<f64>> {
-    let windows = Hops::new(x, weights, sr)?.window_powers(weights, hops)?;
-    Ok(windows.into_iter().map(lufs).collect())
+    measured(x, weights, sr)?.short_term()
 }
 
 #[cfg(test)]

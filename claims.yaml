@@ -93,6 +93,13 @@ claims:
     depends_on: ["safety:LOUDNESS-MATCHES-PYLOUDNORM@1"]
     tests: [tests/ebu3341.rs, tests/ebu3341.json]
     notes: "EBU Tech 3341, 'Loudness Metering: EBU Mode metering to supplement EBU R 128 loudness normalisation', https://tech.ebu.ch/docs/tech/tech3341.pdf (its version was not checked against that page for this release). The tighter meter bounds are asserted in tests/ebu3341.rs, as is the published ±0.1 LU. The signals are synthesised from the test-case descriptions, not read from EBU's files; cases 7 and 8 (programme material) and the true-peak cases are not covered."
+  - id: safety:LOUDNESS-METER-STREAM
+    version: 1.0.0
+    level: T
+    statement: "LoudnessMeter takes a signal in pieces of any lengths (f32 or f64 samples, whole frames) and reads integrated, momentary and short-term loudness bit for bit as integrated_loudness, momentary_loudness and short_term_loudness read of the whole signal: on every signal of vectors/loudness.json and on the EBU Tech 3341 test signals 1 to 6 and 9, in pieces from one frame to the whole signal, and at every length around the hop boundaries at 3364, 11025 and 22051 Hz. The three one-shot functions are the meter fed once, so there is one loudness computation; a refused piece (not whole frames, a NaN or an infinite sample) leaves the meter as it was."
+    depends_on: ["safety:LOUDNESS-MATCHES-PYLOUDNORM@1", "safety:EBU-3341@1"]
+    tests: [tests/meter.rs, src/loudness.rs]
+    notes: "The meter keeps each channel's filter memory and one f64 per channel and 100 ms hop (160 bytes for a second of stereo), not the signal. It is in the Rust crate only; the Python and WebAssembly bindings keep the one-shot functions. When the one-shot functions were rebuilt on the meter, their results were compared with the released 0.1.1 on 30 signals (the loudness vectors, the loudness error vectors, noise at 8 rate and channel layouts, and invalid inputs): 4178815 values equal bit for bit and 41 errors equal word for word (a one-off comparison, not a test in this repository)."
   - id: safety:INPUT-VALIDATION
     version: 1.0.0
     level: T
